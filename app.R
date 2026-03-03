@@ -5,6 +5,16 @@ library(DT)
 library(plotly)
 library(lubridate)
 library(digest)
+library(quanteda)
+library(pwr)
+
+# Source modular analysis files
+source("R/linguistic_analysis.R")
+source("R/linguistic_ui.R")
+source("R/covariate_analysis.R")
+source("R/covariate_ui.R")
+source("R/power_analysis.R")
+source("R/power_ui.R")
 
 # Function to anonymize student data
 anonymize_students <- function(data) {
@@ -83,6 +93,9 @@ ui <- dashboardPage(
       menuItem("Upload Data", tabName = "upload", icon = icon("upload")),
       menuItem("Course Overview", tabName = "overview", icon = icon("chart-line")),
       menuItem("Student Analysis", tabName = "student", icon = icon("user")),
+      menuItem("Linguistic Analysis", tabName = "linguistic", icon = icon("brain")),
+      menuItem("Covariate Analysis", tabName = "covariate", icon = icon("sliders-h")),
+      menuItem("Power Analysis", tabName = "power", icon = icon("bolt")),
       menuItem("Statistical Tests", tabName = "stats", icon = icon("calculator"))
     ),
     
@@ -237,6 +250,15 @@ ui <- dashboardPage(
               )
       ),
       
+      # Linguistic Analysis Tab
+      linguistic_tab_ui(),
+
+      # Covariate Analysis Tab
+      covariate_tab_ui(),
+
+      # Power Analysis Tab
+      power_tab_ui(),
+
       # Statistical Tests Tab
       tabItem(tabName = "stats",
               fluidRow(
@@ -306,21 +328,22 @@ server <- function(input, output, session) {
     return(all_data)
   })
   
-  # Calculate readability metrics
+  # Calculate readability and linguistic metrics
   analyzed_data <- reactive({
     req(perusall_data())
-    
+
     data <- perusall_data()
-    
-    withProgress(message = 'Calculating readability metrics...', value = 0, {
+
+    withProgress(message = 'Analyzing annotations...', value = 0, {
       # Apply readability calculation to each row
+      incProgress(0.1, detail = "Computing readability metrics...")
       n <- nrow(data)
       readability_results <- map(seq_len(n), function(i) {
-        if(i %% 50 == 0) incProgress(1/n * 50)
+        if(i %% 50 == 0) incProgress(0.3/n * 50)
         calculate_readability(data$Comment.text[i])
       })
-      
-      data %>%
+
+      data <- data %>%
         mutate(
           grade_level = map_dbl(readability_results, ~.x$grade_level),
           reading_ease = map_dbl(readability_results, ~.x$reading_ease),
@@ -329,6 +352,14 @@ server <- function(input, output, session) {
           annotation_order = row_number()
         ) %>%
         arrange(Created)
+
+      # Compute linguistic metrics (dictionary-based)
+      incProgress(0.5, detail = "Computing linguistic indicators...")
+      ling_metrics <- calculate_linguistic_batch(data$Comment.text)
+      data <- bind_cols(data, ling_metrics)
+
+      incProgress(0.1, detail = "Done.")
+      data
     })
   })
   
@@ -400,6 +431,18 @@ server <- function(input, output, session) {
     cat("Average Reading Ease:", round(mean(data$reading_ease, na.rm = TRUE), 2), "\n")
     cat("Average Word Count:", round(mean(data$Word.count, na.rm = TRUE), 2), "\n")
     cat("Median Word Count:", median(data$Word.count, na.rm = TRUE), "\n\n")
+
+    cat("Linguistic Analysis (Overall):\n")
+    cat("==============================\n")
+    cat("Avg Critical Thinking Score:", round(mean(data$critical_thinking_score, na.rm = TRUE), 1), "\n")
+    cat("Avg Causal Density:", round(mean(data$causal_density, na.rm = TRUE), 4), "\n")
+    cat("Avg Contrastive Density:", round(mean(data$contrastive_density, na.rm = TRUE), 4), "\n")
+    cat("Avg Hedge Density:", round(mean(data$hedge_density, na.rm = TRUE), 4), "\n")
+    coi_tbl <- table(data$coi_phase[!is.na(data$coi_phase)])
+    if (length(coi_tbl) > 0) {
+      cat("CoI Phase Distribution:", paste(names(coi_tbl), "=", coi_tbl, collapse = ", "), "\n")
+    }
+    cat("\n")
     
     cat("Privacy Protection:\n")
     cat("==================\n")
@@ -455,6 +498,9 @@ server <- function(input, output, session) {
         total_annotations = n(),
         avg_word_count = round(mean(Word.count, na.rm = TRUE), 1),
         avg_grade_level = round(mean(grade_level, na.rm = TRUE), 2),
+        avg_ct_score = round(mean(critical_thinking_score, na.rm = TRUE), 1),
+        avg_causal_dens = round(mean(causal_density, na.rm = TRUE), 4),
+        avg_hedge_dens = round(mean(hedge_density, na.rm = TRUE), 4),
         first_post = min(Created),
         last_post = max(Created),
         .groups = 'drop'
@@ -509,6 +555,10 @@ server <- function(input, output, session) {
         "<tr><td>Average Grade Level</td><td>", round(mean(data$grade_level, na.rm=TRUE), 2), "</td></tr>",
         "<tr><td>Average Reading Ease</td><td>", round(mean(data$reading_ease, na.rm=TRUE), 2), "</td></tr>",
         "<tr><td>Average Word Count</td><td>", round(mean(data$Word.count, na.rm=TRUE), 2), "</td></tr>",
+        "<tr><td>Avg Critical Thinking Score</td><td>", round(mean(data$critical_thinking_score, na.rm=TRUE), 1), "</td></tr>",
+        "<tr><td>Avg Causal Density</td><td>", round(mean(data$causal_density, na.rm=TRUE), 4), "</td></tr>",
+        "<tr><td>Avg Contrastive Density</td><td>", round(mean(data$contrastive_density, na.rm=TRUE), 4), "</td></tr>",
+        "<tr><td>Avg Hedge Density</td><td>", round(mean(data$hedge_density, na.rm=TRUE), 4), "</td></tr>",
         excluded_text,
         "</table>",
         "<p><em>Note: All student data has been anonymized for privacy protection.</em></p>",
@@ -688,17 +738,434 @@ server <- function(input, output, session) {
              yaxis = list(title = "Average Word Count"))
   })
   
-  # Annotation Table
+  # Annotation Table (enriched with linguistic metrics)
   output$annotation_table <- renderDT({
     req(filtered_data())
     filtered_data() %>%
-      select(Student.ID, Assignment, Comment.text, Word.count, 
-             grade_level, reading_ease, Created, Score) %>%
+      select(Student.ID, Assignment, Comment.text, Word.count,
+             grade_level, reading_ease, coi_phase,
+             critical_thinking_score, causal_density, hedge_density,
+             Created, Score) %>%
       datatable(options = list(pageLength = 10, scrollX = TRUE),
                 filter = "top",
                 caption = "All student identifiers have been anonymized")
   })
   
+  # =========================================================================
+  # LINGUISTIC ANALYSIS TAB - Server Outputs
+  # =========================================================================
+
+  # Value Box: Average Critical Thinking Score
+  output$avg_ct_score <- renderValueBox({
+    req(filtered_data())
+    avg_ct <- mean(filtered_data()$critical_thinking_score, na.rm = TRUE)
+    valueBox(
+      round(avg_ct, 1),
+      "Avg Critical Thinking Score",
+      icon = icon("brain"),
+      color = "purple"
+    )
+  })
+
+  # Value Box: Average Causal Density
+  output$avg_causal_density_box <- renderValueBox({
+    req(filtered_data())
+    avg_cd <- mean(filtered_data()$causal_density, na.rm = TRUE)
+    valueBox(
+      format(round(avg_cd, 4), nsmall = 4),
+      "Avg Causal Density",
+      icon = icon("link"),
+      color = "blue"
+    )
+  })
+
+  # Value Box: Average Contrastive Density
+  output$avg_contrastive_density_box <- renderValueBox({
+    req(filtered_data())
+    avg_contd <- mean(filtered_data()$contrastive_density, na.rm = TRUE)
+    valueBox(
+      format(round(avg_contd, 4), nsmall = 4),
+      "Avg Contrastive Density",
+      icon = icon("exchange-alt"),
+      color = "orange"
+    )
+  })
+
+  # Value Box: Average Hedge Density
+  output$avg_hedge_density_box <- renderValueBox({
+    req(filtered_data())
+    avg_hd <- mean(filtered_data()$hedge_density, na.rm = TRUE)
+    valueBox(
+      format(round(avg_hd, 4), nsmall = 4),
+      "Avg Hedge Density",
+      icon = icon("question-circle"),
+      color = "green"
+    )
+  })
+
+  # CoI Phase Distribution Bar Chart
+  output$coi_phase_dist <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data() %>%
+      filter(!is.na(coi_phase)) %>%
+      count(coi_phase) %>%
+      mutate(coi_phase = factor(coi_phase,
+        levels = c("Triggering", "Exploration", "Integration",
+                   "Resolution", "Unclassified")))
+
+    colors <- c("Triggering" = "#e74c3c", "Exploration" = "#3498db",
+                "Integration" = "#2ecc71", "Resolution" = "#9b59b6",
+                "Unclassified" = "#95a5a6")
+
+    plot_ly(data, x = ~coi_phase, y = ~n, type = "bar",
+            marker = list(color = colors[as.character(data$coi_phase)])) %>%
+      layout(xaxis = list(title = "CoI Phase"),
+             yaxis = list(title = "Count"))
+  })
+
+  # CoI Phase by Assignment
+  output$coi_phase_by_assignment <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data() %>%
+      filter(!is.na(coi_phase)) %>%
+      count(Assignment, coi_phase) %>%
+      mutate(coi_phase = factor(coi_phase,
+        levels = c("Triggering", "Exploration", "Integration",
+                   "Resolution", "Unclassified")))
+
+    colors <- c("Triggering" = "#e74c3c", "Exploration" = "#3498db",
+                "Integration" = "#2ecc71", "Resolution" = "#9b59b6",
+                "Unclassified" = "#95a5a6")
+
+    plot_ly(data, x = ~Assignment, y = ~n, type = "bar",
+            color = ~coi_phase, colors = colors) %>%
+      layout(barmode = "stack",
+             xaxis = list(title = "Assignment"),
+             yaxis = list(title = "Count"),
+             legend = list(title = list(text = "CoI Phase")))
+  })
+
+  # Causal Density Timeline
+  output$causal_density_timeline <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data() %>% filter(!is.na(causal_density))
+
+    p <- ggplot(data, aes(x = Created, y = causal_density)) +
+      geom_point(alpha = 0.4, color = "#3498db") +
+      geom_smooth(method = "loess", color = "#e74c3c", se = TRUE) +
+      labs(x = "Date", y = "Causal Connective Density") +
+      theme_minimal()
+
+    ggplotly(p)
+  })
+
+  # Contrastive Density Timeline
+  output$contrastive_density_timeline <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data() %>% filter(!is.na(contrastive_density))
+
+    p <- ggplot(data, aes(x = Created, y = contrastive_density)) +
+      geom_point(alpha = 0.4, color = "#e67e22") +
+      geom_smooth(method = "loess", color = "#e74c3c", se = TRUE) +
+      labs(x = "Date", y = "Contrastive Connective Density") +
+      theme_minimal()
+
+    ggplotly(p)
+  })
+
+  # Hedge Category Breakdown
+  output$hedge_category_breakdown <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data()
+
+    hedge_sums <- tibble(
+      Category = c("Modal Aux.", "Epistemic Verbs", "Epistemic Adj.",
+                    "Epistemic Adv.", "Epistemic Nouns"),
+      Count = c(
+        sum(data$hedge_modal, na.rm = TRUE),
+        sum(data$hedge_verb, na.rm = TRUE),
+        sum(data$hedge_adjective, na.rm = TRUE),
+        sum(data$hedge_adverb, na.rm = TRUE),
+        sum(data$hedge_noun, na.rm = TRUE)
+      )
+    )
+
+    colors <- c("#3498db", "#2ecc71", "#e74c3c", "#9b59b6", "#e67e22")
+
+    plot_ly(hedge_sums, x = ~Category, y = ~Count, type = "bar",
+            marker = list(color = colors)) %>%
+      layout(xaxis = list(title = "Hedge Category (Hyland 1998)"),
+             yaxis = list(title = "Total Count"))
+  })
+
+  # Hedge-to-Booster Ratio Distribution
+  output$hedge_booster_dist <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data() %>% filter(!is.na(hedge_booster_ratio))
+
+    plot_ly(data, x = ~hedge_booster_ratio, type = "histogram",
+            marker = list(color = "#2ecc71")) %>%
+      layout(xaxis = list(title = "Hedge-to-Booster Ratio"),
+             yaxis = list(title = "Count"),
+             shapes = list(
+               list(type = "line", x0 = 2, x1 = 2, y0 = 0, y1 = 1,
+                    yref = "paper", line = list(dash = "dash", color = "red")),
+               list(type = "line", x0 = 1, x1 = 1, y0 = 0, y1 = 1,
+                    yref = "paper", line = list(dash = "dot", color = "orange"))
+             ))
+  })
+
+  # Critical Thinking Score Distribution
+  output$ct_score_dist <- renderPlotly({
+    req(filtered_data())
+    data <- filtered_data() %>% filter(!is.na(critical_thinking_score))
+
+    plot_ly(data, x = ~critical_thinking_score, type = "histogram",
+            marker = list(color = "#9b59b6")) %>%
+      layout(xaxis = list(title = "Critical Thinking Score (0-100)"),
+             yaxis = list(title = "Count"))
+  })
+
+  # Critical Thinking Score by Student (Top 15)
+  output$ct_score_by_student <- renderPlotly({
+    req(filtered_data())
+    data <- aggregate_linguistic_by_student(filtered_data()) %>%
+      arrange(desc(avg_ct_score)) %>%
+      head(15)
+
+    plot_ly(data, x = ~reorder(Student.ID, avg_ct_score),
+            y = ~avg_ct_score, type = "bar",
+            marker = list(color = "#9b59b6")) %>%
+      layout(xaxis = list(title = "Student (Anonymized)"),
+             yaxis = list(title = "Avg Critical Thinking Score"))
+  })
+
+  # Linguistic Detail Table
+  output$linguistic_detail_table <- renderDT({
+    req(filtered_data())
+    filtered_data() %>%
+      select(Student.ID, Assignment, Comment.text, coi_phase,
+             critical_thinking_score, causal_density, contrastive_density,
+             hedge_density, hedge_booster_ratio, Word.count) %>%
+      datatable(options = list(pageLength = 10, scrollX = TRUE),
+                filter = "top")
+  })
+
+  # =========================================================================
+  # COVARIATE ANALYSIS TAB - Server Outputs
+  # =========================================================================
+
+  # Reactive to store covariate analysis results
+  cov_result <- reactiveVal(NULL)
+
+  observeEvent(input$run_covariate, {
+    req(filtered_data())
+    data <- filtered_data()
+
+    # Build time_index
+    data <- data %>%
+      mutate(time_index = as.numeric(difftime(Created, min(Created), units = "days")))
+
+    # Handle time_period IV
+    iv <- input$cov_iv
+    if (iv == "time_period") {
+      split_point <- median(data$Created)
+      data <- data %>%
+        mutate(time_period = factor(ifelse(Created <= split_point, "Early", "Late")))
+    }
+    if (iv == "none") iv <- character(0)
+
+    # Remove DV and IV from covariates to avoid duplication
+    covariates <- input$cov_covariates
+    covariates <- setdiff(covariates, c(input$cov_dv, iv))
+
+    result <- run_covariate_analysis(data, input$cov_dv, iv, covariates)
+    result$data <- data
+    result$iv <- iv
+    result$dv <- input$cov_dv
+    result$covariates <- covariates
+    cov_result(result)
+  })
+
+  # ANCOVA output
+  output$cov_anova_output <- renderPrint({
+    req(cov_result())
+    res <- cov_result()
+    if (!is.null(res$error)) {
+      cat(res$error)
+      return()
+    }
+    cat("ANOVA Table (with Partial Eta-Squared)\n")
+    cat("Formula:", res$formula_str, "\n")
+    cat("N =", res$n_obs, "\n\n")
+    print(res$anova_table)
+  })
+
+  # Adjusted means plot
+  output$cov_adjusted_means_plot <- renderPlotly({
+    req(cov_result())
+    res <- cov_result()
+    if (is.null(res$model) || length(res$iv) == 0 || res$iv == "none") {
+      return(plotly_empty() %>% layout(title = "Select an independent variable to see adjusted means"))
+    }
+
+    adj_means <- compute_adjusted_means(res$model, res$data_clean, res$iv)
+    if (is.null(adj_means) || nrow(adj_means) == 0) {
+      return(plotly_empty() %>% layout(title = "Unable to compute adjusted means"))
+    }
+
+    plot_ly(adj_means, x = ~group, y = ~adjusted_mean, type = "bar",
+            error_y = list(type = "data", array = ~se),
+            marker = list(color = "#3498db")) %>%
+      layout(xaxis = list(title = res$iv),
+             yaxis = list(title = paste("Adjusted Mean:", res$dv)))
+  })
+
+  # Full regression summary
+  output$cov_regression_output <- renderPrint({
+    req(cov_result())
+    res <- cov_result()
+    if (!is.null(res$error)) {
+      cat(res$error)
+      return()
+    }
+    print(res$model_summary)
+  })
+
+  # Diagnostic plots
+  output$cov_diagnostics_plot <- renderPlot({
+    req(cov_result())
+    res <- cov_result()
+    if (is.null(res$model)) return()
+
+    diag_data <- generate_diagnostic_data(res$model)
+    if (is.null(diag_data)) return()
+
+    par(mfrow = c(1, 2))
+    # Residuals vs Fitted
+    plot(diag_data$fitted, diag_data$residuals,
+         xlab = "Fitted Values", ylab = "Residuals",
+         main = "Residuals vs Fitted", pch = 16, col = rgb(0, 0, 0, 0.4))
+    abline(h = 0, col = "red", lty = 2)
+
+    # Q-Q Plot
+    qqnorm(diag_data$residuals, pch = 16, col = rgb(0, 0, 0, 0.4),
+           main = "Normal Q-Q Plot")
+    qqline(diag_data$residuals, col = "red")
+  })
+
+  # Interpretation
+  output$cov_interpretation <- renderUI({
+    req(cov_result())
+    res <- cov_result()
+    text <- interpret_covariate_results(res, res$dv, res$iv, res$covariates)
+    HTML(text)
+  })
+
+  # =========================================================================
+  # POWER ANALYSIS TAB - Server Outputs
+  # =========================================================================
+
+  # Reactive: get current effect size
+  pwr_effect_size <- reactive({
+    if (input$pwr_effect_preset == "Custom") {
+      req(input$pwr_custom_effect)
+      return(input$pwr_custom_effect)
+    }
+    get_effect_size(input$pwr_test_type, input$pwr_effect_preset)
+  })
+
+  # Required sample size display
+  output$pwr_sample_size_display <- renderUI({
+    req(pwr_effect_size())
+    es <- pwr_effect_size()
+    k <- if (input$pwr_test_type == "One-way ANOVA") input$pwr_k_groups else 2
+    u <- if (input$pwr_test_type == "Linear Regression") input$pwr_u_predictors else 1
+
+    # Compute at user-selected power
+    res_user <- compute_sample_size(input$pwr_test_type, es, input$pwr_alpha,
+                                     input$pwr_power, k, u)
+    # Compute at standard benchmarks
+    res_80 <- compute_sample_size(input$pwr_test_type, es, input$pwr_alpha, 0.80, k, u)
+    res_85 <- compute_sample_size(input$pwr_test_type, es, input$pwr_alpha, 0.85, k, u)
+
+    HTML(paste0(
+      "<div style='text-align: center;'>",
+      "<h2 style='color: #2c3e50; margin-bottom: 5px;'>N = ",
+      if (!is.na(res_user$total)) res_user$total else "N/A", "</h2>",
+      "<p style='color: #7f8c8d;'>Total required at power = ", input$pwr_power, "</p>",
+      "<p>", res_user$n, " ", res_user$per, "</p>",
+      "<hr>",
+      "<table style='width:100%; text-align:center;'>",
+      "<tr><th>Power = 0.80</th><th>Power = 0.85</th></tr>",
+      "<tr><td><strong>N = ", if (!is.na(res_80$total)) res_80$total else "N/A",
+      "</strong></td>",
+      "<td><strong>N = ", if (!is.na(res_85$total)) res_85$total else "N/A",
+      "</strong></td></tr></table>",
+      "<p style='font-size: 11px; color: #95a5a6;'>Effect size: ", es,
+      " | Alpha: ", input$pwr_alpha, " | Test: ", input$pwr_test_type, "</p>",
+      "</div>"
+    ))
+  })
+
+  # Dataset context
+  output$pwr_dataset_context <- renderUI({
+    if (is.null(tryCatch(filtered_data(), error = function(e) NULL))) {
+      return(HTML("<p style='color: #95a5a6;'><em>Upload data to see your current sample size.</em></p>"))
+    }
+    data <- filtered_data()
+    n_students <- length(unique(data$Student.ID))
+    n_annotations <- nrow(data)
+    HTML(paste0(
+      "<p><strong>Your current dataset:</strong> ",
+      n_students, " students, ", n_annotations, " annotations</p>"
+    ))
+  })
+
+  # Power Curve
+  output$pwr_power_curve <- renderPlotly({
+    req(pwr_effect_size())
+    es <- pwr_effect_size()
+    k <- if (input$pwr_test_type == "One-way ANOVA") input$pwr_k_groups else 2
+    u <- if (input$pwr_test_type == "Linear Regression") input$pwr_u_predictors else 1
+
+    curve_data <- compute_power_curve(input$pwr_test_type, es, input$pwr_alpha,
+                                       k, u, n_max = 300)
+
+    p <- ggplot(curve_data, aes(x = n, y = power)) +
+      geom_line(color = "#3498db", linewidth = 1.2) +
+      geom_hline(yintercept = 0.80, linetype = "dashed", color = "#e74c3c", alpha = 0.7) +
+      geom_hline(yintercept = 0.85, linetype = "dashed", color = "#e67e22", alpha = 0.7) +
+      annotate("text", x = max(curve_data$n) * 0.9, y = 0.82,
+               label = "Power = 0.80", color = "#e74c3c", size = 3) +
+      annotate("text", x = max(curve_data$n) * 0.9, y = 0.87,
+               label = "Power = 0.85", color = "#e67e22", size = 3) +
+      labs(x = "Sample Size (n per group)", y = "Power") +
+      ylim(0, 1) +
+      theme_minimal()
+
+    ggplotly(p)
+  })
+
+  # Sensitivity Table
+  output$pwr_sensitivity_table <- renderDT({
+    req(input$pwr_test_type)
+    k <- if (input$pwr_test_type == "One-way ANOVA") input$pwr_k_groups else 2
+    u <- if (input$pwr_test_type == "Linear Regression") input$pwr_u_predictors else 1
+
+    tbl <- compute_sensitivity_table(input$pwr_test_type, input$pwr_alpha, k, u)
+    if (is.null(tbl)) return(datatable(data.frame(Message = "No data available")))
+
+    datatable(tbl, options = list(pageLength = 10, dom = "t"),
+              rownames = FALSE,
+              caption = paste("Required total N for", input$pwr_test_type,
+                              "at alpha =", input$pwr_alpha))
+  })
+
+  # =========================================================================
+  # EXISTING STATISTICAL TESTS - Server Outputs
+  # =========================================================================
+
   # Regression Analysis
   output$regression_output <- renderPrint({
     req(filtered_data())
